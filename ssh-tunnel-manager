@@ -78,27 +78,43 @@ start_tunnel() {
     return 0
   fi
 
+  local -a target
   if [[ -n "$remote_user" ]]; then
     # Use ProxyJump method when remote_user is specified
-    ssh -J "${bastion_user}@${bastion_host}" \
-      -L "${local_port}:localhost:${remote_port}" \
-      -N "${remote_user}@${remote_host}" \
-      -o ExitOnForwardFailure=yes \
-      -o ServerAliveInterval=60 \
-      -o ServerAliveCountMax=3 \
-      >"$log_file" 2>&1 &
+    target=(-J "${bastion_user}@${bastion_host}"
+      -L "${local_port}:localhost:${remote_port}"
+      "${remote_user}@${remote_host}")
   else
     # Original direct method via bastion_host
-    ssh -N -L "${local_port}:${remote_host}:${remote_port}" \
-      "${bastion_user}@${bastion_host}" \
-      -o ExitOnForwardFailure=yes \
-      -o ServerAliveInterval=60 \
-      -o ServerAliveCountMax=3 \
-      >"$log_file" 2>&1 &
+    target=(-L "${local_port}:${remote_host}:${remote_port}"
+      "${bastion_user}@${bastion_host}")
   fi
 
-  echo $! >"$pid_file"
-  echo "Started tunnel '$name' (PID: $!)"
+  # Authenticate in the foreground so security-key touch prompts ("Confirm user
+  # presence for key ...") and PIN prompts reach this terminal; -f moves ssh to
+  # the background once the forward is listening. -E keeps ssh's own log
+  # messages in the log file. ControlPath=none gives the tunnel its own
+  # connection, so the process listening on the local port belongs to this
+  # tunnel and `stm stop` cannot kill a shared ControlMaster. (A ProxyJump hop
+  # is a separate ssh that may still reuse a shared bastion connection.)
+  : >"$log_file"
+  if ! ssh -f -N -E "$log_file" \
+    -o ControlMaster=no \
+    -o ControlPath=none \
+    -o ExitOnForwardFailure=yes \
+    -o ServerAliveInterval=60 \
+    -o ServerAliveCountMax=3 \
+    "${target[@]}"; then
+    echo "Failed to start tunnel '$name' (log: $log_file)" >&2
+    tail -n 5 "$log_file" >&2
+    return 1
+  fi
+
+  # After -f the backgrounded ssh is the process listening on the local port.
+  local pid
+  pid=$(lsof -nP -t -a -c ssh -iTCP:"$local_port" -sTCP:LISTEN | head -n 1)
+  echo "$pid" >"$pid_file"
+  echo "Started tunnel '$name' (PID: $pid)"
 }
 #
 # start_tunnel() {
@@ -300,7 +316,7 @@ start_all_tunnels() {
   fi
 
   for tunnel in $tunnels; do
-    start_tunnel_from_config "$tunnel"
+    start_tunnel_from_config "$tunnel" || true
   done
 }
 
@@ -377,7 +393,7 @@ start_reconnect_daemon() {
     for tunnel in $(get_enabled_tunnels); do
       if ! is_tunnel_running "$tunnel"; then
         echo "$(date): Reconnecting tunnel '$tunnel'..." >>"${LOG_DIR}/daemon.log"
-        start_tunnel_from_config "$tunnel"
+        start_tunnel_from_config "$tunnel" || true
       fi
     done
     sleep "$RECONNECT_INTERVAL"
