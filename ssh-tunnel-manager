@@ -52,12 +52,17 @@ parse_config() {
   RECONNECT_INTERVAL=${RECONNECT_INTERVAL:-$DEFAULT_RECONNECT_INTERVAL}
 }
 
-# Helper function to get enabled tunnels from config
+# Helper function to get enabled tunnels from config.
+# `name` and `enabled` sit on separate lines of each [[tunnels]] block, so the
+# block is collected first and printed when the next block (or the file) ends.
 get_enabled_tunnels() {
-  awk '/name.*=.*".*"/ && /enabled.*=.*true/ {
-        match($0, /"([^"]+)"/, arr)
-        print arr[1]
-    }' "${CONFIG_FILE}"
+  awk '
+    function emit() { if (name != "" && enabled == "true") print name }
+    /^\[\[tunnels\]\]/ { emit(); name = ""; enabled = ""; next }
+    /^name[ \t]*=/ { match($0, /"[^"]+"/); name = substr($0, RSTART + 1, RLENGTH - 2) }
+    /^enabled[ \t]*=/ { enabled = ($0 ~ /^enabled[ \t]*=[ \t]*true/) ? "true" : "false" }
+    END { emit() }
+  ' "${CONFIG_FILE}"
 }
 
 # Function to start a tunnel
